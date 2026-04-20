@@ -72,7 +72,12 @@ def ensure_directory(path: Path) -> None:
 
 configure_yolo_config_dir()
 
-from ultralytics import YOLO  # noqa: E402
+
+def get_yolo_class():
+    # Import Ultralytics only when inference is needed so web-service startup stays light.
+    from ultralytics import YOLO
+
+    return YOLO
 
 
 def stage_context(
@@ -114,13 +119,13 @@ def resolve_car_detector_source() -> str:
 
 
 @lru_cache(maxsize=1)
-def get_car_detector() -> YOLO:
-    return YOLO(resolve_car_detector_source())
+def get_car_detector() -> Any:
+    return get_yolo_class()(resolve_car_detector_source())
 
 
 @lru_cache(maxsize=4)
-def get_brand_classifier(model_path: str) -> YOLO:
-    return YOLO(model_path)
+def get_brand_classifier(model_path: str) -> Any:
+    return get_yolo_class()(model_path)
 
 
 def create_app() -> Flask:
