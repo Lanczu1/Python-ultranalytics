@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Car Brand Detector</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/styles.css') }}">
+  </head>
+  <body>
+    <main class="page-shell">
+      <section class="hero">
+        <div>
+          <p class="eyebrow">Ultralytics YOLOv8 + Flask</p>
+          <h1>Car Brand Detector</h1>
+          <p class="hero-copy">
+            Upload a photo of a car to identify its brand.
+          </p>
+        </div>
+        <div class="model-pill">
+          <span>Model</span>
+          <strong>{{ model_name }}</strong>
+        </div>
+      </section>
+
+      {% with messages = get_flashed_messages() %}
+        {% if messages %}
+          <section class="alerts" aria-live="polite">
+            {% for message in messages %}
+              <p>{{ message }}</p>
+            {% endfor %}
+          </section>
+        {% endif %}
+      {% endwith %}
+
+      <section class="workspace">
+        <form class="upload-panel" action="{{ url_for('predict') }}" method="post" enctype="multipart/form-data">
+          <label class="file-picker">
+            <span class="file-picker-title">Choose Image</span>
+            <input type="file" name="image" accept="image/*" required>
+          </label>
+
+          <label class="confidence-control" for="confidence">
+            <span>Confidence threshold</span>
+            <input id="confidence" name="confidence" type="range" min="0.05" max="0.95" step="0.05" value="{{ confidence_threshold|default(0.25) }}">
+          </label>
+
+          <button class="detect-button" type="submit">Detect Objects</button>
+        </form>
+
+        <section class="workflow-panel" aria-live="polite">
+          <div class="stage-card stage-{{ stage1_state|default('idle') }}">
+            <p class="stage-label">Stage 1</p>
+            <h2>Vehicle Detection</h2>
+            <p class="stage-status">{{ stage1_status }}</p>
+          </div>
+          <div class="stage-card stage-{{ stage2_state|default('idle') }}">
+            <p class="stage-label">Stage 2</p>
+            <h2>Brand Check</h2>
+            <p class="stage-status">{{ stage2_status }}</p>
+          </div>
+        </section>
+
+        {% if error %}
+          <section class="result-panel">
+            <div class="detections">
+              <h2>Check the image</h2>
+              <p class="empty-state">{{ message }}</p>
+            </div>
+
+            {% if original_image %}
+              <div class="image-grid">
+                <figure>
+                  <figcaption>Uploaded Image</figcaption>
+                  <img src="{{ original_image }}" alt="Uploaded image">
+                </figure>
+              </div>
+            {% endif %}
+          </section>
+        {% elif result_image and brand %}
+          <section class="result-panel">
+            <div class="image-grid">
+              <figure>
+                <figcaption>Uploaded Image</figcaption>
+                <img src="{{ original_image }}" alt="Uploaded image">
+              </figure>
+              <figure>
+                <figcaption>Detection Result</figcaption>
+                <img src="{{ result_image }}" alt="Detection result with bounding boxes">
+              </figure>
+            </div>
+
+            <div class="detections">
+              <h2>Detected Brand</h2>
+              <p class="brand-name">{{ brand }}</p>
+              <p class="brand-confidence">Confidence: {{ (confidence * 100)|round(1) }}%</p>
+              <details class="box-toggle">
+                <summary>Bounding box coordinates</summary>
+                <p>{{ box }}</p>
+              </details>
+            </div>
+          </section>
+        {% endif %}
+      </section>
+    </main>
+  </body>
+</html>

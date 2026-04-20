@@ -1,0 +1,14 @@
+.venv/
+__pycache__/
+.ruff_cache/
+.pytest_cache/
+*.py[cod]
+.env
+*.log
+runs/
+uploads/*
+static/results/*
+*.pt
+!uploads/.gitkeep
+!static/results/.gitkeep
+!models/.gitkeep
