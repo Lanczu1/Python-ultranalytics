@@ -1,20 +1,32 @@
 from __future__ import annotations
 
 import os
+import tempfile
+from functools import lru_cache
+from pathlib import Path
 from typing import Any, Optional
 from uuid import uuid4
 
-from flask import Flask, flash, redirect, render_template, request, send_from_directory, url_for
-from ultralytics import YOLO
+from flask import (
+    Flask,
+    flash,
+    jsonify,
+    redirect,
+    render_template,
+    request,
+    send_from_directory,
+    url_for,
+)
 from werkzeug.utils import secure_filename
 
-UPLOAD_DIR = "uploads"
-RESULT_DIR = os.path.join("static", "results")
-MODEL_DIR = "models"
+BASE_DIR = Path(__file__).resolve().parent
+UPLOAD_DIR = BASE_DIR / "uploads"
+RESULT_DIR = BASE_DIR / "static" / "results"
+MODEL_DIR = BASE_DIR / "models"
 BRAND_MODEL_FILENAME = "best.pt"
-BRAND_MODEL_PATH = os.path.join(MODEL_DIR, BRAND_MODEL_FILENAME)
+BRAND_MODEL_PATH = MODEL_DIR / BRAND_MODEL_FILENAME
 BRAND_MODEL_DISPLAY_PATH = "models/best.pt"
-CAR_DETECTOR_MODEL = "yolov8n.pt"
+CAR_DETECTOR_MODEL_FILENAME = "yolov8n.pt"
 ALLOWED_EXTENSIONS = {"jpg", "jpeg", "png", "bmp", "webp"}
 DEFAULT_CONFIDENCE = 0.10
 VEHICLE_CLASS_IDS = {2, 5, 7}
@@ -26,6 +38,41 @@ BRAND_MODEL_MISSING_MESSAGE = (
 NO_BRAND_MESSAGE = (
     "A car was detected, but no supported brand was identified at the selected confidence."
 )
+_brand_model_warning_emitted = False
+_brand_model_override_warning_emitted = False
+
+
+def configure_yolo_config_dir() -> None:
+    configured_dir = os.getenv("YOLO_CONFIG_DIR")
+    if configured_dir:
+        ensure_directory(Path(configured_dir))
+        return
+
+    candidate_dirs = [
+        BASE_DIR / ".cache" / "Ultralytics",
+        Path(tempfile.gettempdir()) / "Ultralytics",
+    ]
+
+    for candidate_dir in candidate_dirs:
+        try:
+            ensure_directory(candidate_dir)
+        except OSError:
+            continue
+
+        os.environ["YOLO_CONFIG_DIR"] = str(candidate_dir)
+        return
+
+
+def ensure_directory(path: Path) -> None:
+    path.mkdir(parents=True, exist_ok=True)
+    probe_file = path / ".write_test"
+    probe_file.write_text("ok", encoding="utf-8")
+    probe_file.unlink()
+
+
+configure_yolo_config_dir()
+
+from ultralytics import YOLO  # noqa: E402
 
 
 def stage_context(
@@ -42,28 +89,53 @@ def stage_context(
     }
 
 
+def get_brand_model_name() -> str:
+    brand_model_path = resolve_brand_model_path()
+    return Path(brand_model_path).name if brand_model_path else BRAND_MODEL_DISPLAY_PATH
+
+
+def ensure_runtime_directories() -> None:
+    for directory in (UPLOAD_DIR, RESULT_DIR, MODEL_DIR):
+        directory.mkdir(parents=True, exist_ok=True)
+
+
+def resolve_car_detector_source() -> str:
+    override = os.getenv("YOLO_CAR_MODEL_PATH")
+    if override:
+        return override
+
+    local_weights = BASE_DIR / CAR_DETECTOR_MODEL_FILENAME
+    if local_weights.exists():
+        return str(local_weights)
+
+    # Keeping the default model name lets Ultralytics download it automatically
+    # when the file is not bundled with the deployment.
+    return CAR_DETECTOR_MODEL_FILENAME
+
+
+@lru_cache(maxsize=1)
+def get_car_detector() -> YOLO:
+    return YOLO(resolve_car_detector_source())
+
+
+@lru_cache(maxsize=4)
+def get_brand_classifier(model_path: str) -> YOLO:
+    return YOLO(model_path)
+
+
 def create_app() -> Flask:
     app = Flask(__name__)
     app.config["SECRET_KEY"] = os.getenv("SECRET_KEY", "dev-secret-change-me")
     app.config["MAX_CONTENT_LENGTH"] = 12 * 1024 * 1024
 
-    os.makedirs(UPLOAD_DIR, exist_ok=True)
-    os.makedirs(RESULT_DIR, exist_ok=True)
-    os.makedirs(MODEL_DIR, exist_ok=True)
-
-    car_detector = YOLO(CAR_DETECTOR_MODEL)
-    brand_model_path = resolve_brand_model_path()
-    brand_classifier = YOLO(brand_model_path) if brand_model_path else None
-    model_name = (
-        os.path.basename(brand_model_path) if brand_model_path else BRAND_MODEL_DISPLAY_PATH
-    )
+    ensure_runtime_directories()
 
     @app.route("/")
     def home() -> str:
         return render_template(
             "index.html",
             confidence_threshold=DEFAULT_CONFIDENCE,
-            model_name=model_name,
+            model_name=get_brand_model_name(),
             **stage_context(
                 "Waiting for an image upload.",
                 "idle",
@@ -72,9 +144,19 @@ def create_app() -> Flask:
             ),
         )
 
+    @app.route("/healthz")
+    def healthz():
+        return jsonify(
+            {
+                "status": "ok",
+                "brand_model_available": resolve_brand_model_path() is not None,
+                "yolo_config_dir": os.getenv("YOLO_CONFIG_DIR"),
+            }
+        )
+
     @app.route("/uploads/<path:filename>")
     def uploaded_file(filename: str):
-        return send_from_directory(UPLOAD_DIR, filename)
+        return send_from_directory(str(UPLOAD_DIR), filename)
 
     @app.route("/predict", methods=["POST"])
     def predict():
@@ -90,11 +172,15 @@ def create_app() -> Flask:
 
         confidence = parse_confidence(request.form.get("confidence"))
         upload_name = build_unique_filename(uploaded.filename)
-        upload_path = os.path.join(UPLOAD_DIR, upload_name)
-        uploaded.save(upload_path)
+        upload_path = UPLOAD_DIR / upload_name
+        uploaded.save(str(upload_path))
         original_image = url_for("uploaded_file", filename=upload_name)
 
-        car_results = car_detector.predict(source=upload_path, conf=confidence, save=False)
+        car_results = get_car_detector().predict(
+            source=str(upload_path),
+            conf=confidence,
+            save=False,
+        )
         car_detected = has_vehicle_detection(car_results[0])
         if not car_detected:
             return render_template(
@@ -102,7 +188,7 @@ def create_app() -> Flask:
                 confidence_threshold=confidence,
                 error="no_car",
                 message=NO_CAR_MESSAGE,
-                model_name=model_name,
+                model_name=get_brand_model_name(),
                 original_image=original_image,
                 stage1_result=False,
                 **stage_context(
@@ -113,13 +199,14 @@ def create_app() -> Flask:
                 ),
             )
 
-        if brand_classifier is None:
+        brand_model_path = resolve_brand_model_path()
+        if brand_model_path is None:
             return render_template(
                 "index.html",
                 confidence_threshold=confidence,
                 error="brand_model_missing",
                 message=BRAND_MODEL_MISSING_MESSAGE,
-                model_name=model_name,
+                model_name=get_brand_model_name(),
                 original_image=original_image,
                 stage1_result=True,
                 **stage_context(
@@ -130,7 +217,12 @@ def create_app() -> Flask:
                 ),
             )
 
-        brand_results = brand_classifier.predict(source=upload_path, conf=confidence, save=False)
+        brand_classifier = get_brand_classifier(brand_model_path)
+        brand_results = brand_classifier.predict(
+            source=str(upload_path),
+            conf=confidence,
+            save=False,
+        )
         brand_result = brand_results[0]
         top_detection = collect_top_detection(brand_result)
 
@@ -140,7 +232,7 @@ def create_app() -> Flask:
                 confidence_threshold=confidence,
                 error="no_brand",
                 message=NO_BRAND_MESSAGE,
-                model_name=model_name,
+                model_name=get_brand_model_name(),
                 original_image=original_image,
                 stage1_result=True,
                 **stage_context(
@@ -152,8 +244,8 @@ def create_app() -> Flask:
             )
 
         result_name = f"detected_{upload_name}"
-        result_path = os.path.join(RESULT_DIR, result_name)
-        brand_result.save(filename=result_path)
+        result_path = RESULT_DIR / result_name
+        brand_result.save(filename=str(result_path))
         result_image = url_for("static", filename=f"results/{result_name}")
 
         return render_template(
@@ -162,7 +254,7 @@ def create_app() -> Flask:
             brand=top_detection["brand"],
             confidence=top_detection["confidence"],
             confidence_threshold=confidence,
-            model_name=model_name,
+            model_name=get_brand_model_name(),
             original_image=original_image,
             result_image=result_image,
             stage1_result=True,
@@ -178,21 +270,27 @@ def create_app() -> Flask:
 
 
 def resolve_brand_model_path() -> Optional[str]:
+    global _brand_model_override_warning_emitted, _brand_model_warning_emitted
+
     override = os.getenv("YOLO_MODEL_PATH")
     if override:
-        if os.path.exists(override):
+        if Path(override).exists():
             return override
 
-        print(f"Warning: YOLO_MODEL_PATH does not exist: {override}")
+        if not _brand_model_override_warning_emitted:
+            print(f"Warning: YOLO_MODEL_PATH does not exist: {override}")
+            _brand_model_override_warning_emitted = True
         return None
 
-    if os.path.exists(BRAND_MODEL_PATH):
-        return BRAND_MODEL_PATH
+    if BRAND_MODEL_PATH.exists():
+        return str(BRAND_MODEL_PATH)
 
-    print(
-        f"Warning: {BRAND_MODEL_DISPLAY_PATH} is missing; brand detection will not work until "
-        "training produces custom weights."
-    )
+    if not _brand_model_warning_emitted:
+        print(
+            f"Warning: {BRAND_MODEL_DISPLAY_PATH} is missing; brand detection will not work until "
+            "training produces custom weights."
+        )
+        _brand_model_warning_emitted = True
     return None
 
 
@@ -257,4 +355,8 @@ app = create_app()
 
 
 if __name__ == "__main__":
-    app.run(debug=True)
+    app.run(
+        host="0.0.0.0",
+        port=int(os.getenv("PORT", "5000")),
+        debug=os.getenv("FLASK_DEBUG", "0") == "1",
+    )

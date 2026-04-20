@@ -68,6 +68,48 @@ $env:YOLO_MODEL_PATH = "runs/detect/custom_train/weights/best.pt"
 python app.py
 ```
 
+## Deploy on Render
+
+This repository now includes a [render.yaml](render.yaml) blueprint for Render.
+
+Key deployment changes:
+
+- Uses `gunicorn` instead of Flask's development server
+- Binds to `0.0.0.0:$PORT` for Render health checks
+- Defers YOLO model loading until the first prediction request
+- Forces Ultralytics to use a writable config directory
+- Uses `opencv-python-headless` for Linux server compatibility
+
+### Option 1: Blueprint deploy
+
+1. Push this repository to GitHub.
+2. In Render, choose `New +` -> `Blueprint`.
+3. Select this repository.
+4. Render will read `render.yaml` and create the web service automatically.
+
+### Option 2: Manual Render service
+
+If you create the service manually, use these commands:
+
+```text
+Build Command: pip install --upgrade pip && pip install -r requirements.txt
+Start Command: gunicorn app:app --bind 0.0.0.0:$PORT --workers 1 --threads 4 --timeout 120
+```
+
+Recommended environment variables:
+
+```text
+SECRET_KEY=<generate-a-random-secret>
+YOLO_CONFIG_DIR=/tmp/Ultralytics
+```
+
+### Model files on Render
+
+- The app can deploy even if `models/best.pt` is missing.
+- Brand detection stays disabled until `models/best.pt` is available.
+- If you want brand detection in production, commit `models/best.pt` or provide a path with `YOLO_MODEL_PATH`.
+- `yolov8n.pt` is also allowed in Git now if you want to bundle the stage 1 detector instead of downloading it at runtime.
+
 ## Add a Custom Dataset
 
 1. Put training images in `dataset/images/train/`.
