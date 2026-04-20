@@ -13,5 +13,4 @@ static/results/*
 !uploads/.gitkeep
 !static/results/.gitkeep
 !models/.gitkeep
-!models/best.pt
 !yolov8n.pt
