@@ -1,7 +1,0 @@
-# Update these paths and class names after adding your custom dataset.
-path: .
-train: images/train
-val: images/val
-
-names:
-  0: custom_object

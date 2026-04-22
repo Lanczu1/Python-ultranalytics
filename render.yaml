@@ -1,13 +1,11 @@
 services:
   - type: web
-    name: python-ultranalytics
+    name: plate-detection-ocr
     runtime: python
     buildCommand: pip install --upgrade pip && pip install -r requirements.txt
-    startCommand: gunicorn app:app --bind 0.0.0.0:$PORT --workers 1 --threads 4 --timeout 120
+    startCommand: streamlit run app.py --server.address 0.0.0.0 --server.port $PORT --server.headless true
     envVars:
       - key: PYTHON_VERSION
         value: 3.11.11
-      - key: SECRET_KEY
-        generateValue: true
       - key: YOLO_CONFIG_DIR
         value: /tmp/Ultralytics

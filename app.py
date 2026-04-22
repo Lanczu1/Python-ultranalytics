@@ -1,367 +1,307 @@
 from __future__ import annotations
 
-import os
-import tempfile
-from functools import lru_cache
+from datetime import datetime
 from pathlib import Path
-from typing import Any, Optional
-from uuid import uuid4
 
-from flask import (
-    Flask,
-    flash,
-    jsonify,
-    redirect,
-    render_template,
-    request,
-    send_from_directory,
-    url_for,
+import cv2
+import pandas as pd
+import streamlit as st
+
+from src.plate_pipeline import (
+    append_record,
+    assess_plate_quality,
+    bgr_to_rgb,
+    configure_cpu_runtime,
+    crop_plate,
+    detect_plates,
+    detect_plates_robust,
+    draw_plate_boxes,
+    ensure_project_folders,
+    get_sample_images,
+    load_image_from_bytes,
+    load_image_from_path,
+    load_yolo_model,
+    describe_model_classes,
+    looks_like_plate_model,
+    recommended_padding_ratio,
+    safe_filename,
 )
-from werkzeug.utils import secure_filename
+from src.strict_plate_reader import (
+    DEFAULT_PLATE_REGEX,
+    UNSURE_PLATE,
+    load_easyocr_reader,
+    read_plate_strict,
+)
 
 BASE_DIR = Path(__file__).resolve().parent
+MODEL_PATH = BASE_DIR / "models" / "best.pt"
 UPLOAD_DIR = BASE_DIR / "uploads"
 RESULT_DIR = BASE_DIR / "static" / "results"
-MODEL_DIR = BASE_DIR / "models"
-BRAND_MODEL_FILENAME = "best.pt"
-BRAND_MODEL_PATH = MODEL_DIR / BRAND_MODEL_FILENAME
-BRAND_MODEL_DISPLAY_PATH = "models/best.pt"
-CAR_DETECTOR_MODEL_FILENAME = "yolov8n.pt"
-ALLOWED_EXTENSIONS = {"jpg", "jpeg", "png", "bmp", "webp"}
-DEFAULT_CONFIDENCE = 0.10
-VEHICLE_CLASS_IDS = {2, 5, 7}
-NO_CAR_MESSAGE = "No car detected in the uploaded image. Please upload a photo of a car."
-BRAND_MODEL_MISSING_MESSAGE = (
-    "A car was detected, but the brand model is missing. Train the model first so "
-    "models/best.pt is available."
+RECORD_PATH = BASE_DIR / "records" / "plate_detections.csv"
+SAMPLE_DIRS = (
+    BASE_DIR / "dataset" / "Plate Detection" / "images" / "val",
+    BASE_DIR / "dataset" / "Plate Detection" / "images" / "train",
 )
-NO_BRAND_MESSAGE = (
-    "A car was detected, but no supported brand was identified at the selected confidence."
-)
-_brand_model_warning_emitted = False
-_brand_model_override_warning_emitted = False
 
 
-def configure_yolo_config_dir() -> None:
-    configured_dir = os.getenv("YOLO_CONFIG_DIR")
-    if configured_dir:
-        ensure_directory(Path(configured_dir))
-        return
-
-    candidate_dirs = [
-        BASE_DIR / ".cache" / "Ultralytics",
-        Path(tempfile.gettempdir()) / "Ultralytics",
-    ]
-
-    for candidate_dir in candidate_dirs:
-        try:
-            ensure_directory(candidate_dir)
-        except OSError:
-            continue
-
-        os.environ["YOLO_CONFIG_DIR"] = str(candidate_dir)
-        return
+@st.cache_resource(show_spinner=False)
+def get_cached_model(model_path: str):
+    return load_yolo_model(Path(model_path))
 
 
-def ensure_directory(path: Path) -> None:
-    path.mkdir(parents=True, exist_ok=True)
-    probe_file = path / ".write_test"
-    probe_file.write_text("ok", encoding="utf-8")
-    probe_file.unlink()
+@st.cache_resource(show_spinner=False)
+def get_cached_reader():
+    return load_easyocr_reader()
 
 
-configure_yolo_config_dir()
+def save_result_images(run_id: str, annotated_bgr, crop_bgr, processed_gray) -> dict[str, Path]:
+    RESULT_DIR.mkdir(parents=True, exist_ok=True)
 
+    annotated_path = RESULT_DIR / f"{run_id}_annotated.jpg"
+    crop_path = RESULT_DIR / f"{run_id}_crop.jpg"
+    processed_path = RESULT_DIR / f"{run_id}_processed.jpg"
 
-def get_yolo_class():
-    # Import Ultralytics only when inference is needed so web-service startup stays light.
-    from ultralytics import YOLO
+    cv2.imwrite(str(annotated_path), annotated_bgr)
+    cv2.imwrite(str(crop_path), crop_bgr)
+    cv2.imwrite(str(processed_path), processed_gray)
 
-    return YOLO
-
-
-def stage_context(
-    stage1_status: str,
-    stage1_state: str,
-    stage2_status: str,
-    stage2_state: str,
-) -> dict[str, str]:
     return {
-        "stage1_status": stage1_status,
-        "stage1_state": stage1_state,
-        "stage2_status": stage2_status,
-        "stage2_state": stage2_state,
+        "annotated_path": annotated_path,
+        "crop_path": crop_path,
+        "processed_path": processed_path,
     }
 
 
-def get_brand_model_name() -> str:
-    brand_model_path = resolve_brand_model_path()
-    return Path(brand_model_path).name if brand_model_path else BRAND_MODEL_DISPLAY_PATH
+def show_recent_records() -> None:
+    if not RECORD_PATH.exists():
+        return
+
+    records = pd.read_csv(RECORD_PATH)
+    if records.empty:
+        return
+
+    st.subheader("Recent Records")
+    st.dataframe(records.tail(10).iloc[::-1], use_container_width=True, hide_index=True)
 
 
-def ensure_runtime_directories() -> None:
-    for directory in (UPLOAD_DIR, RESULT_DIR, MODEL_DIR):
-        directory.mkdir(parents=True, exist_ok=True)
+def read_selected_image(uploaded_file, selected_sample: str):
+    if uploaded_file is not None:
+        image_bgr = load_image_from_bytes(uploaded_file.getvalue())
+        filename = safe_filename(uploaded_file.name)
+        upload_path = UPLOAD_DIR / filename
+        cv2.imwrite(str(upload_path), image_bgr)
+        return image_bgr, filename
+
+    if selected_sample != "None":
+        sample_path = BASE_DIR / selected_sample
+        return load_image_from_path(sample_path), sample_path.name
+
+    return None, ""
 
 
-def resolve_car_detector_source() -> str:
-    override = os.getenv("YOLO_CAR_MODEL_PATH")
-    if override:
-        return override
+def main() -> None:
+    st.set_page_config(page_title="License Plate Detection + OCR", layout="wide")
+    ensure_project_folders((UPLOAD_DIR, RESULT_DIR, RECORD_PATH.parent))
+    configure_cpu_runtime()
 
-    local_weights = BASE_DIR / CAR_DETECTOR_MODEL_FILENAME
-    if local_weights.exists():
-        return str(local_weights)
+    st.title("License Plate Detection + Plate Number Reading")
 
-    # Keeping the default model name lets Ultralytics download it automatically
-    # when the file is not bundled with the deployment.
-    return CAR_DETECTOR_MODEL_FILENAME
+    sample_images = get_sample_images(SAMPLE_DIRS, BASE_DIR)
 
+    with st.sidebar:
+        st.header("Settings")
+        model_path = st.text_input("YOLOv8 model", value=str(MODEL_PATH))
+        confidence = st.slider("Detection confidence", 0.05, 0.95, 0.25, 0.05)
+        image_size = st.select_slider("YOLO image size", options=[416, 512, 640, 768], value=640)
+        max_detections = st.slider("Max plates", 1, 5, 3)
+        high_detail = st.checkbox("High-detail fallback", value=True)
+        min_ocr_confidence = st.slider("Minimum OCR confidence", 0.50, 0.98, 0.60, 0.01)
+        plate_regex = st.text_input("Plate regex", value=DEFAULT_PLATE_REGEX)
+        selected_sample = st.selectbox("Sample image", options=["None"] + sample_images)
+        st.caption("Ryzen 5 + 8 GB RAM tip: start with 640 image size and keep high-detail fallback on.")
 
-@lru_cache(maxsize=1)
-def get_car_detector() -> Any:
-    return get_yolo_class()(resolve_car_detector_source())
+    uploaded_file = st.file_uploader(
+        "Vehicle image",
+        type=["jpg", "jpeg", "png", "bmp", "webp"],
+        help="Maximum upload size is 20 MB, controlled by .streamlit/config.toml.",
+    )
 
+    image_bgr, image_filename = read_selected_image(uploaded_file, selected_sample)
 
-@lru_cache(maxsize=4)
-def get_brand_classifier(model_path: str) -> Any:
-    return get_yolo_class()(model_path)
+    if image_bgr is None:
+        st.info("Upload a vehicle image or choose a sample image from the sidebar.")
+        show_recent_records()
+        return
 
+    image_height, image_width = image_bgr.shape[:2]
+    preview_width = min(image_width, 1100)
+    st.image(bgr_to_rgb(image_bgr), caption=image_filename, width=preview_width)
+    st.caption(
+        f"Original resolution: {image_width} x {image_height}px. "
+        "Detection and OCR use the original uploaded pixels."
+    )
 
-def create_app() -> Flask:
-    app = Flask(__name__)
-    app.config["SECRET_KEY"] = os.getenv("SECRET_KEY", "dev-secret-change-me")
-    app.config["MAX_CONTENT_LENGTH"] = 12 * 1024 * 1024
+    if not Path(model_path).exists():
+        st.error(
+            "YOLOv8 plate model not found. Put your trained model at models/best.pt "
+            "or enter the correct .pt path in the sidebar."
+        )
+        return
 
-    ensure_runtime_directories()
+    if st.button("Detect and Read Plate", type="primary", use_container_width=True):
+        with st.spinner("Detecting license plate..."):
+            try:
+                model = get_cached_model(model_path)
+                if not looks_like_plate_model(model):
+                    class_names = ", ".join(describe_model_classes(model))
+                    st.error(
+                        "The selected YOLO model does not look like a license plate detector. "
+                        f"Model classes: {class_names}. Train a plate model and save it as models/best.pt."
+                    )
+                    return
 
-    @app.route("/")
-    def home() -> str:
-        return render_template(
-            "index.html",
-            confidence_threshold=DEFAULT_CONFIDENCE,
-            model_name=get_brand_model_name(),
-            **stage_context(
-                "Waiting for an image upload.",
-                "idle",
-                "Brand check starts after a vehicle is found.",
-                "idle",
-            ),
+                detector = detect_plates_robust if high_detail else detect_plates
+                detections = detector(
+                    model=model,
+                    image_bgr=image_bgr,
+                    confidence=confidence,
+                    image_size=image_size,
+                    max_detections=max_detections,
+                )
+            except Exception as exc:
+                st.error(f"Detection failed: {exc}")
+                return
+
+        if not detections:
+            st.warning("No license plate was detected. Try a clearer image or lower confidence.")
+            append_record(
+                RECORD_PATH,
+                {
+                    "date_time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                    "image_filename": image_filename,
+                    "plate_number": "NO_PLATE_DETECTED",
+                    "detection_confidence": 0.0,
+                    "ocr_confidence": 0.0,
+                    "status": "no_plate_detected",
+                },
+            )
+            show_recent_records()
+            return
+
+        best_detection = detections[0]
+        plate_quality = assess_plate_quality(best_detection.xyxy)
+        crop_bgr = crop_plate(
+            image_bgr,
+            best_detection.xyxy,
+            padding_ratio=recommended_padding_ratio(best_detection.xyxy),
         )
 
-    @app.route("/healthz")
-    def healthz():
-        return jsonify(
+        with st.spinner("Reading plate number with EasyOCR..."):
+            try:
+                reader = get_cached_reader()
+                ocr_result = read_plate_strict(
+                    ocr_reader=reader,
+                    plate_bgr=crop_bgr,
+                    plate_regex=plate_regex,
+                    minimum_confidence=min_ocr_confidence,
+                    reject_tiny=True,
+                )
+            except Exception as exc:
+                ocr_result = None
+                st.warning(f"EasyOCR could not run: {exc}")
+
+        plate_text = UNSURE_PLATE
+        best_guess_text = ""
+        ocr_confidence = 0.0
+        ocr_status = "ocr_failed"
+        processed_image = crop_bgr
+        if ocr_result is not None:
+            plate_text = ocr_result.plate
+            ocr_confidence = ocr_result.confidence
+            ocr_status = ocr_result.status
+            best_guess_text = ocr_result.best_guess
+            processed_image = ocr_result.processed_image if ocr_result.processed_image is not None else crop_bgr
+
+            if plate_text == UNSURE_PLATE:
+                st.warning("OCR result is invalid or low confidence. Returning UNSURE.")
+
+        if plate_quality.status != "ok":
+            st.warning(plate_quality.message)
+
+        annotated_bgr = draw_plate_boxes(image_bgr, detections, plate_text=plate_text)
+        run_id = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        saved_paths = save_result_images(
+            run_id=run_id,
+            annotated_bgr=annotated_bgr,
+            crop_bgr=crop_bgr,
+            processed_gray=processed_image,
+        )
+
+        append_record(
+            RECORD_PATH,
             {
-                "status": "ok",
-                "brand_model_available": resolve_brand_model_path() is not None,
-                "yolo_config_dir": os.getenv("YOLO_CONFIG_DIR"),
-            }
+                "date_time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "image_filename": image_filename,
+                "plate_number": plate_text,
+                "detection_confidence": round(best_detection.confidence, 4),
+                "ocr_confidence": round(ocr_confidence, 4),
+                "status": ocr_status,
+            },
         )
 
-    @app.route("/uploads/<path:filename>")
-    def uploaded_file(filename: str):
-        return send_from_directory(str(UPLOAD_DIR), filename)
-
-    @app.route("/predict", methods=["POST"])
-    def predict():
-        uploaded = request.files.get("image")
-
-        if uploaded is None or uploaded.filename == "":
-            flash("Please choose an image file before running detection.")
-            return redirect(url_for("home"))
-
-        if not is_allowed_file(uploaded.filename):
-            flash("Unsupported file type. Please upload JPG, PNG, BMP, or WEBP.")
-            return redirect(url_for("home"))
-
-        confidence = parse_confidence(request.form.get("confidence"))
-        upload_name = build_unique_filename(uploaded.filename)
-        upload_path = UPLOAD_DIR / upload_name
-        uploaded.save(str(upload_path))
-        original_image = url_for("uploaded_file", filename=upload_name)
-
-        car_results = get_car_detector().predict(
-            source=str(upload_path),
-            conf=confidence,
-            save=False,
-        )
-        car_detected = has_vehicle_detection(car_results[0])
-        if not car_detected:
-            return render_template(
-                "index.html",
-                confidence_threshold=confidence,
-                error="no_car",
-                message=NO_CAR_MESSAGE,
-                model_name=get_brand_model_name(),
-                original_image=original_image,
-                stage1_result=False,
-                **stage_context(
-                    "No vehicle detected in the image.",
-                    "error",
-                    "Skipped because stage 1 did not find a vehicle.",
-                    "idle",
-                ),
+        left, right = st.columns([1.45, 1])
+        with left:
+            st.subheader("Detection Result")
+            st.image(bgr_to_rgb(annotated_bgr), use_container_width=True)
+        with right:
+            st.subheader("Plate Details")
+            st.metric("Plate number", plate_text)
+            st.metric("Detection confidence", f"{best_detection.confidence:.2%}")
+            st.metric("OCR confidence", f"{ocr_confidence:.2%}")
+            if plate_text == UNSURE_PLATE and best_guess_text:
+                st.caption(f"Best OCR guess, not trusted: {best_guess_text}")
+            st.caption(
+                f"Detected plate box: {plate_quality.box_width} x {plate_quality.box_height}px "
+                f"({plate_quality.status})."
             )
 
-        brand_model_path = resolve_brand_model_path()
-        if brand_model_path is None:
-            return render_template(
-                "index.html",
-                confidence_threshold=confidence,
-                error="brand_model_missing",
-                message=BRAND_MODEL_MISSING_MESSAGE,
-                model_name=get_brand_model_name(),
-                original_image=original_image,
-                stage1_result=True,
-                **stage_context(
-                    "Vehicle detected successfully.",
-                    "success",
-                    "Brand check could not start because the brand model is missing.",
-                    "error",
-                ),
+            crop_col, processed_col = st.columns(2)
+            with crop_col:
+                st.image(bgr_to_rgb(crop_bgr), caption="Cropped plate", use_container_width=True)
+            with processed_col:
+                st.image(
+                    bgr_to_rgb(processed_image),
+                    caption="Strong preprocessed plate",
+                    use_container_width=True,
+                    clamp=True,
+                )
+
+        st.caption(
+            "Saved: "
+            f"{saved_paths['annotated_path'].relative_to(BASE_DIR)} | "
+            f"{saved_paths['crop_path'].relative_to(BASE_DIR)} | "
+            f"{saved_paths['processed_path'].relative_to(BASE_DIR)}"
+        )
+
+        if len(detections) > 1:
+            st.subheader("All Detected Plates")
+            st.dataframe(
+                [
+                    {
+                        "rank": index + 1,
+                        "confidence": round(detection.confidence, 4),
+                        "box_xyxy": detection.xyxy,
+                    }
+                    for index, detection in enumerate(detections)
+                ],
+                use_container_width=True,
+                hide_index=True,
             )
 
-        brand_classifier = get_brand_classifier(brand_model_path)
-        brand_results = brand_classifier.predict(
-            source=str(upload_path),
-            conf=confidence,
-            save=False,
-        )
-        brand_result = brand_results[0]
-        top_detection = collect_top_detection(brand_result)
-
-        if top_detection is None:
-            return render_template(
-                "index.html",
-                confidence_threshold=confidence,
-                error="no_brand",
-                message=NO_BRAND_MESSAGE,
-                model_name=get_brand_model_name(),
-                original_image=original_image,
-                stage1_result=True,
-                **stage_context(
-                    "Vehicle detected successfully.",
-                    "success",
-                    "Brand check ran, but no supported brand matched the image.",
-                    "warning",
-                ),
-            )
-
-        result_name = f"detected_{upload_name}"
-        result_path = RESULT_DIR / result_name
-        brand_result.save(filename=str(result_path))
-        result_image = url_for("static", filename=f"results/{result_name}")
-
-        return render_template(
-            "index.html",
-            box=top_detection["box"],
-            brand=top_detection["brand"],
-            confidence=top_detection["confidence"],
-            confidence_threshold=confidence,
-            model_name=get_brand_model_name(),
-            original_image=original_image,
-            result_image=result_image,
-            stage1_result=True,
-            **stage_context(
-                "Vehicle detected successfully.",
-                "success",
-                f"Brand identified as {top_detection['brand']}.",
-                "success",
-            ),
-        )
-
-    return app
-
-
-def resolve_brand_model_path() -> Optional[str]:
-    global _brand_model_override_warning_emitted, _brand_model_warning_emitted
-
-    override = os.getenv("YOLO_MODEL_PATH")
-    if override:
-        if Path(override).exists():
-            return override
-
-        if not _brand_model_override_warning_emitted:
-            print(f"Warning: YOLO_MODEL_PATH does not exist: {override}")
-            _brand_model_override_warning_emitted = True
-        return None
-
-    if BRAND_MODEL_PATH.exists():
-        return str(BRAND_MODEL_PATH)
-
-    if not _brand_model_warning_emitted:
-        print(
-            f"Warning: {BRAND_MODEL_DISPLAY_PATH} is missing; brand detection will not work until "
-            "training produces custom weights."
-        )
-        _brand_model_warning_emitted = True
-    return None
-
-
-def is_allowed_file(filename: str) -> bool:
-    suffix = os.path.splitext(filename)[1].lower().lstrip(".")
-    return suffix in ALLOWED_EXTENSIONS
-
-
-def build_unique_filename(filename: str) -> str:
-    safe_name = secure_filename(filename)
-    stem, suffix = os.path.splitext(safe_name)
-    return f"{stem or 'image'}_{uuid4().hex[:10]}{suffix.lower()}"
-
-
-def parse_confidence(raw_value: Optional[str]) -> float:
-    if raw_value is None:
-        return DEFAULT_CONFIDENCE
-
-    try:
-        confidence = float(raw_value)
-    except ValueError:
-        return DEFAULT_CONFIDENCE
-
-    return min(max(confidence, 0.05), 0.95)
-
-
-def has_vehicle_detection(result: Any) -> bool:
-    boxes = getattr(result, "boxes", None)
-    if boxes is None:
-        return False
-
-    for box in boxes:
-        if box.cls is None:
-            continue
-
-        class_id = int(box.cls[0].item())
-        if class_id in VEHICLE_CLASS_IDS:
-            return True
-
-    return False
-
-
-def collect_top_detection(result: Any) -> Optional[dict[str, Any]]:
-    boxes = getattr(result, "boxes", None)
-    names = getattr(result, "names", {})
-    if boxes is None or len(boxes) == 0:
-        return None
-
-    top_box = max(boxes, key=lambda box: float(box.conf[0].item()) if box.conf is not None else 0.0)
-    class_id = int(top_box.cls[0].item()) if top_box.cls is not None else -1
-    confidence = float(top_box.conf[0].item()) if top_box.conf is not None else 0.0
-    coordinates = [round(float(value), 2) for value in top_box.xyxy[0].tolist()]
-
-    return {
-        "brand": names.get(class_id, f"class_{class_id}"),
-        "confidence": round(confidence, 2),
-        "box": coordinates,
-    }
-
-
-app = create_app()
+        show_recent_records()
+    else:
+        show_recent_records()
 
 
 if __name__ == "__main__":
-    app.run(
-        host="0.0.0.0",
-        port=int(os.getenv("PORT", "5000")),
-        debug=os.getenv("FLASK_DEBUG", "0") == "1",
-    )
+    main()

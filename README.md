@@ -1,148 +1,291 @@
-# YOLOv8 Flask Object Detection App
+# License Plate Detection and Plate Number Reading
 
-This project implements the Flask web application requested in
-`PT-Week_12_Image_Recognition.md`, excluding the presentation slides.
+This project is a beginner-friendly Automatic Number Plate Recognition (ANPR)
+system built with:
 
-It includes:
+- Python
+- Ultralytics YOLOv8
+- OpenCV
+- EasyOCR
+- Streamlit
+- CSV logging
 
-- Home page with an image upload form
-- YOLOv8 prediction route using Ultralytics
-- Result display with uploaded image, detected image, labels, confidence, and box coordinates
-- Custom dataset folder structure for YOLOv8 training
-- Training and command-line prediction helper scripts
+The app detects the license plate area from a vehicle image, draws a bounding
+box, crops the plate, applies OpenCV preprocessing, reads the plate text with
+OCR, and saves the result to a simple log file.
 
-## System Structure
+Accuracy is not 100%. Real-world results depend on blur, distance, lighting,
+camera angle, plate style, and the quality of the trained YOLOv8 model.
+
+## Main Features
+
+- Upload a vehicle image or choose a sample image
+- Detect the license plate with YOLOv8
+- Draw the detected bounding box on the original image
+- Crop the detected plate region
+- Preprocess the plate crop with:
+  - resize
+  - grayscale
+  - contrast enhancement
+  - sharpening
+  - thresholding
+- Read the plate number with EasyOCR
+- Show:
+  - original image with bounding box
+  - cropped plate
+  - processed plate
+  - detected plate text
+  - detection confidence
+  - OCR confidence
+- Save each result to a CSV record
+
+## Folder Structure
 
 ```text
-YOLO-FLASK/
-  app.py
-  predict_image.py
-  train_custom_yolov8.py
+Python-ultranalytics/
+  .streamlit/
+    config.toml                    # Streamlit upload size and theme
+  app.py                           # Streamlit web app
+  predict_image.py                 # Command-line single-image prediction
+  train_custom_yolov8.py           # YOLOv8 training script
   requirements.txt
-  pyproject.toml
-  dataset/
-    data.yaml
-    images/
-      train/
-      val/
-    labels/
-      train/
-      val/
+  README.md
+  yolov8n.pt                       # Base YOLOv8 nano model used for training
   models/
+    best.pt                        # Place your trained license-plate model here
+  src/
+    __init__.py
+    plate_pipeline.py              # Detection, crop, helpers, CSV logging
+    strict_plate_reader.py         # Preprocessing + EasyOCR + text cleanup
+  dataset/
+    Plate Detection/
+      data.yaml
+      images/
+        train/
+        val/
+      labels/
+        train/
+        val/
+  uploads/                         # Uploaded vehicle images
   static/
-    css/
-      styles.css
-    results/
-  templates/
-    index.html
-  uploads/
+    results/                       # Saved annotated/cropped/processed images
+  records/
+    plate_detections.csv           # Auto-created result log
+  runs/
+    detect/                        # YOLO training output
 ```
 
-## Setup
+## Installation
 
-```bash
-python -m venv .venv
-.venv\Scripts\activate
+Use Python 3.10 or newer.
+
+```powershell
+py -m venv .venv
+.\.venv\Scripts\activate
+py -m pip install --upgrade pip
 pip install -r requirements.txt
 ```
 
-## Run the Flask App
+If `py` does not work on your machine, use `python` instead.
 
-```bash
-python app.py
-```
+EasyOCR downloads its recognition files the first time it runs, so the first OCR
+attempt can be slower than the next ones.
 
-Open:
+## Where To Place The YOLOv8 Model
 
-```text
-http://127.0.0.1:5000
-```
-
-If `models/best.pt` exists, the app uses it. Otherwise, it falls back to
-`yolov8n.pt`.
-
-You can also point to a specific model:
-
-```bash
-$env:YOLO_MODEL_PATH = "runs/detect/custom_train/weights/best.pt"
-python app.py
-```
-
-## Deploy on Render
-
-This repository now includes a [render.yaml](render.yaml) blueprint for Render.
-
-Key deployment changes:
-
-- Uses `gunicorn` instead of Flask's development server
-- Binds to `0.0.0.0:$PORT` for Render health checks
-- Defers YOLO model loading until the first prediction request
-- Forces Ultralytics to use a writable config directory
-- Uses `opencv-python-headless` for Linux server compatibility
-
-### Option 1: Blueprint deploy
-
-1. Push this repository to GitHub.
-2. In Render, choose `New +` -> `Blueprint`.
-3. Select this repository.
-4. Render will read `render.yaml` and create the web service automatically.
-
-### Option 2: Manual Render service
-
-If you create the service manually, use these commands:
+Place your trained YOLOv8 license-plate detector here:
 
 ```text
-Build Command: pip install --upgrade pip && pip install -r requirements.txt
-Start Command: gunicorn app:app --bind 0.0.0.0:$PORT --workers 1 --threads 4 --timeout 120
+models/best.pt
 ```
 
-Recommended environment variables:
+The Streamlit sidebar also lets you enter a different `.pt` path if you want to
+test another model.
+
+Important:
+
+- `yolov8n.pt` is only the base YOLOv8 model
+- `yolov8n.pt` is not already trained for license plates
+- the app expects a trained plate detector such as `models/best.pt`
+
+This workspace already contains a trained starter model at `models/best.pt`.
+
+## How The System Works
+
+1. The user uploads a vehicle image.
+2. YOLOv8 detects the plate bounding box.
+3. The app chooses the best detection by confidence.
+4. The plate area is cropped with a small padding.
+5. The crop is preprocessed with OpenCV.
+6. EasyOCR reads text from several processed plate variants.
+7. The app keeps the best valid plate result, or returns `UNSURE`.
+8. The result is saved to `records/plate_detections.csv`.
+
+## Run The Streamlit App
+
+```powershell
+streamlit run app.py
+```
+
+Then open:
 
 ```text
-SECRET_KEY=<generate-a-random-secret>
-YOLO_CONFIG_DIR=/tmp/Ultralytics
+http://localhost:8501
 ```
 
-### Model files on Render
+## Step-By-Step App Usage
 
-- The app can deploy even if `models/best.pt` is missing.
-- Brand detection stays disabled until `models/best.pt` is available.
-- If you want brand detection in production, commit `models/best.pt` or provide a path with `YOLO_MODEL_PATH`.
-- `yolov8n.pt` is also allowed in Git now if you want to bundle the stage 1 detector instead of downloading it at runtime.
+1. Run `streamlit run app.py`
+2. Upload a car or motorcycle image, or choose a sample image from the sidebar
+3. Check that the model path points to `models/best.pt`
+4. Click `Detect and Read Plate`
+5. View:
+   - original image with the plate box
+   - cropped plate image
+   - processed plate image
+   - detected text
+   - detection confidence
+   - OCR confidence
+6. Check the CSV log in `records/plate_detections.csv`
 
-## Add a Custom Dataset
+## Output Log
 
-1. Put training images in `dataset/images/train/`.
-2. Put validation images in `dataset/images/val/`.
-3. Put matching YOLO label files in `dataset/labels/train/` and `dataset/labels/val/`.
-4. Edit `dataset/data.yaml` and replace `custom_object` with your class names.
-
-YOLO label format:
+Each detection is saved to:
 
 ```text
-class_id x_center y_center width height
+records/plate_detections.csv
 ```
 
-Values must be normalized from `0` to `1`.
+Columns:
 
-## Train YOLOv8
+- `date_time`
+- `image_filename`
+- `plate_number`
+- `detection_confidence`
+- `ocr_confidence`
+- `status`
 
-```bash
-python train_custom_yolov8.py --data dataset/data.yaml --epochs 20 --imgsz 640
+Possible status examples:
+
+- `ok`
+- `no_plate_detected`
+- `invalid_or_low_confidence`
+- `tiny_plate`
+
+## Beginner Notes About OCR
+
+The default plate regex is:
+
+```text
+^[A-Z0-9]{5,10}$
 ```
 
-After training, copy the best weights:
+This is a general default for many plate styles. If your country or dataset uses
+a stricter format, change the regex in the Streamlit sidebar.
 
-```bash
-Copy-Item -LiteralPath runs\detect\custom_train\weights\best.pt -Destination models\best.pt
+If OCR cannot read the plate clearly, the app returns:
+
+```text
+UNSURE
 ```
 
-Then restart the Flask app.
+That is intentional. It is better to say "not confident" than to return a wrong
+plate number.
 
-## Test Prediction from the Terminal
+## Recommended Settings For AMD Ryzen 5 7000 Series + 8 GB RAM
 
-```bash
-python predict_image.py path\to\image.jpg
+For inference in the app:
+
+- Detection confidence: `0.25`
+- YOLO image size: `640`
+- High-detail fallback: `On`
+- Minimum OCR confidence: `0.60`
+
+These settings are the best balance of speed and accuracy for a CPU-only laptop
+or desktop with limited RAM.
+
+## Train A Fast YOLOv8 Model
+
+This project already includes `train_custom_yolov8.py`.
+
+### Fast starter training
+
+Good when you want a quick model on Ryzen 5:
+
+```powershell
+py train_custom_yolov8.py --epochs 15 --imgsz 416 --batch 8 --workers 2 --threads 6 --device cpu --name plate_detector_fast
 ```
 
-The result image is saved to `static/results/prediction.jpg`.
+### Balanced training
+
+Good default for your hardware:
+
+```powershell
+py train_custom_yolov8.py
+```
+
+Current defaults:
+
+- epochs: `40`
+- image size: `512`
+- batch: `8`
+- workers: `2`
+- threads: `6` or lower depending on CPU
+
+### Higher accuracy training
+
+Slower, but usually better:
+
+```powershell
+py train_custom_yolov8.py --epochs 60 --imgsz 640 --batch 4 --workers 2 --threads 6 --device cpu --name plate_detector_accurate
+```
+
+After training, the script automatically copies the best weights to:
+
+```text
+models/best.pt
+```
+
+## Test From The Terminal
+
+Run one image from the command line:
+
+```powershell
+py predict_image.py "dataset\Plate Detection\images\val\Cars102.png"
+```
+
+Example with custom regex:
+
+```powershell
+py predict_image.py "path\to\vehicle.jpg" --plate-regex "^[A-Z0-9]{5,10}$" --min-ocr-confidence 0.60
+```
+
+Verbose mode:
+
+```powershell
+py predict_image.py "path\to\vehicle.jpg" --verbose
+```
+
+## Error Handling Included
+
+The project already handles these cases:
+
+- model file is missing
+- image file is unreadable
+- no license plate is detected
+- plate crop is too small for reliable OCR
+- OCR runs but cannot read a valid plate clearly
+
+## Tips To Improve Accuracy
+
+- Use clear vehicle images
+- Keep the plate visible and not too far away
+- Avoid very dark, blurry, or heavily tilted images
+- Train on images from the same country and camera style as your real data
+- Use more labeled training images if you want better YOLO detection accuracy
+- If OCR keeps failing, try a stricter regex that matches your real plate format
+
+## Important Reminder
+
+This is a student-friendly project, not a law-enforcement-grade ANPR system.
+Always manually verify important OCR results.

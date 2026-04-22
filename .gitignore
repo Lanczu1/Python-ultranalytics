@@ -9,8 +9,10 @@ __pycache__/
 runs/
 uploads/*
 static/results/*
+records/*.csv
 *.pt
 !uploads/.gitkeep
 !static/results/.gitkeep
+!records/.gitkeep
 !models/.gitkeep
 !yolov8n.pt
