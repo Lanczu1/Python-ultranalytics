@@ -42,6 +42,11 @@ SAMPLE_DIRS = (
     BASE_DIR / "dataset" / "Plate Detection" / "images" / "val",
     BASE_DIR / "dataset" / "Plate Detection" / "images" / "train",
 )
+ACCURACY_DEFAULT_CONFIDENCE = 0.25
+ACCURACY_DEFAULT_IMAGE_SIZE = 640
+ACCURACY_DEFAULT_MAX_PLATES = 5
+ACCURACY_DEFAULT_HIGH_DETAIL = True
+ACCURACY_DEFAULT_MIN_OCR_CONFIDENCE = 0.60
 
 
 @st.cache_resource(show_spinner=False)
@@ -221,15 +226,34 @@ def main() -> None:
         st.header("Settings")
         with st.form("config_form"):
             model_path = st.text_input("YOLOv8 model", value=str(MODEL_PATH))
-            confidence = st.slider("Detection confidence", 0.05, 0.95, 0.25, 0.05)
-            image_size = st.select_slider("YOLO image size", options=[416, 512, 640, 768], value=640)
-            max_detections = st.slider("Max plates", 1, 5, 3)
-            high_detail = st.checkbox("High-detail fallback", value=True)
-            min_ocr_confidence = st.slider("Minimum OCR confidence", 0.50, 0.98, 0.60, 0.01)
+            confidence = st.slider(
+                "Detection confidence",
+                0.05,
+                0.95,
+                ACCURACY_DEFAULT_CONFIDENCE,
+                0.05,
+            )
+            image_size = st.select_slider(
+                "YOLO image size",
+                options=[416, 512, 640, 768],
+                value=ACCURACY_DEFAULT_IMAGE_SIZE,
+            )
+            max_detections = st.slider("Max plates", 1, 5, ACCURACY_DEFAULT_MAX_PLATES)
+            high_detail = st.checkbox("High-detail fallback", value=ACCURACY_DEFAULT_HIGH_DETAIL)
+            min_ocr_confidence = st.slider(
+                "Minimum OCR confidence",
+                0.50,
+                0.98,
+                ACCURACY_DEFAULT_MIN_OCR_CONFIDENCE,
+                0.01,
+            )
             plate_regex = st.text_input("Plate regex", value=DEFAULT_PLATE_REGEX)
             selected_sample = st.selectbox("Sample image", options=["None"] + sample_images)
-            st.form_submit_button("Apply Configuration")
-            
+            config_applied = st.form_submit_button("Apply Configuration", use_container_width=True)
+
+        if config_applied:
+            st.success("Accuracy-focused configuration applied.")
+
 
     uploaded_file = st.file_uploader(
         "Vehicle image",
@@ -300,14 +324,6 @@ def main() -> None:
             show_recent_records()
             return
 
-        best_detection = detections[0]
-        plate_quality = assess_plate_quality(best_detection.xyxy)
-        crop_bgr = crop_plate(
-            image_bgr,
-            best_detection.xyxy,
-            padding_ratio=recommended_padding_ratio(best_detection.xyxy),
-        )
-
         ocr_loading = st.empty()
         ocr_loading.markdown("""
         <style>
@@ -331,44 +347,101 @@ def main() -> None:
         </style>
         <div class="custom-loader-container">
             <div class="custom-loader"></div>
-            <div class="custom-loading-text">READING PLATE NUMBER WITH EASYOCR...</div>
+        <div class="custom-loading-text">READING PLATE NUMBER WITH EASYOCR...</div>
         </div>
         """, unsafe_allow_html=True)
 
+        plate_results: list[dict[str, object]] = []
+        ocr_reader = None
+        ocr_failures: list[str] = []
         try:
-            reader = get_cached_reader()
-            ocr_result = read_plate_strict(
-                ocr_reader=reader,
-                plate_bgr=crop_bgr,
-                plate_regex=plate_regex,
-                minimum_confidence=min_ocr_confidence,
-                reject_tiny=True,
-            )
+            ocr_reader = get_cached_reader()
         except Exception as exc:
-            ocr_result = None
             st.warning(f"EasyOCR could not run: {exc}")
-            
+
+        for index, detection in enumerate(detections, start=1):
+            crop_bgr = crop_plate(
+                image_bgr,
+                detection.xyxy,
+                padding_ratio=recommended_padding_ratio(detection.xyxy),
+            )
+            plate_quality = assess_plate_quality(detection.xyxy)
+            ocr_result = None
+
+            if ocr_reader is not None:
+                try:
+                    ocr_result = read_plate_strict(
+                        ocr_reader=ocr_reader,
+                        plate_bgr=crop_bgr,
+                        plate_regex=plate_regex,
+                        minimum_confidence=min_ocr_confidence,
+                        reject_tiny=True,
+                    )
+                except Exception as exc:
+                    ocr_failures.append(f"Plate {index}: {exc}")
+
+            plate_text = UNSURE_PLATE
+            best_guess_text = ""
+            ocr_confidence = 0.0
+            ocr_status = "ocr_failed"
+            processed_image = crop_bgr
+            if ocr_result is not None:
+                plate_text = ocr_result.plate
+                best_guess_text = ocr_result.best_guess
+                ocr_confidence = ocr_result.confidence
+                ocr_status = ocr_result.status
+                processed_image = (
+                    ocr_result.processed_image if ocr_result.processed_image is not None else crop_bgr
+                )
+
+            plate_results.append(
+                {
+                    "index": index,
+                    "detection": detection,
+                    "crop_bgr": crop_bgr,
+                    "plate_quality": plate_quality,
+                    "plate_text": plate_text,
+                    "best_guess_text": best_guess_text,
+                    "ocr_confidence": ocr_confidence,
+                    "ocr_status": ocr_status,
+                    "processed_image": processed_image,
+                }
+            )
+
         ocr_loading.empty()
 
-        plate_text = UNSURE_PLATE
-        best_guess_text = ""
-        ocr_confidence = 0.0
-        ocr_status = "ocr_failed"
-        processed_image = crop_bgr
-        if ocr_result is not None:
-            plate_text = ocr_result.plate
-            ocr_confidence = ocr_result.confidence
-            ocr_status = ocr_result.status
-            best_guess_text = ocr_result.best_guess
-            processed_image = ocr_result.processed_image if ocr_result.processed_image is not None else crop_bgr
+        for failure_message in ocr_failures:
+            st.warning(f"EasyOCR could not run for {failure_message}")
 
-            if plate_text == UNSURE_PLATE:
+        unsure_count = sum(1 for result in plate_results if result["plate_text"] == UNSURE_PLATE)
+        if unsure_count:
+            if len(plate_results) == 1:
                 st.warning("OCR result is invalid or low confidence. Returning UNSURE.")
+            else:
+                st.warning(
+                    f"{unsure_count} of {len(plate_results)} detected plates returned UNSURE."
+                )
 
-        if plate_quality.status != "ok":
-            st.warning(plate_quality.message)
+        for result in plate_results:
+            plate_quality = result["plate_quality"]
+            if plate_quality.status != "ok":
+                st.warning(f"Plate {result['index']}: {plate_quality.message}")
 
-        annotated_bgr = draw_plate_boxes(image_bgr, detections, plate_text=plate_text)
+        primary_result = plate_results[0]
+        best_detection = primary_result["detection"]
+        plate_quality = primary_result["plate_quality"]
+        crop_bgr = primary_result["crop_bgr"]
+        plate_text = primary_result["plate_text"]
+        best_guess_text = primary_result["best_guess_text"]
+        ocr_confidence = primary_result["ocr_confidence"]
+        ocr_status = primary_result["ocr_status"]
+        processed_image = primary_result["processed_image"]
+
+        annotated_bgr = draw_plate_boxes(
+            image_bgr,
+            detections,
+            plate_texts=[str(result["plate_text"]) for result in plate_results],
+        )
         run_id = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
         saved_paths = save_result_images(
             run_id=run_id,
@@ -377,17 +450,20 @@ def main() -> None:
             processed_gray=processed_image,
         )
 
-        append_record(
-            RECORD_PATH,
-            {
-                "date_time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                "image_filename": image_filename,
-                "plate_number": plate_text,
-                "detection_confidence": round(best_detection.confidence, 4),
-                "ocr_confidence": round(ocr_confidence, 4),
-                "status": ocr_status,
-            },
-        )
+        timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        for result in plate_results:
+            detection = result["detection"]
+            append_record(
+                RECORD_PATH,
+                {
+                    "date_time": timestamp,
+                    "image_filename": image_filename,
+                    "plate_number": result["plate_text"],
+                    "detection_confidence": round(detection.confidence, 4),
+                    "ocr_confidence": round(float(result["ocr_confidence"]), 4),
+                    "status": result["ocr_status"],
+                },
+            )
 
         left, right = st.columns([1.45, 1])
         with left:
@@ -395,23 +471,28 @@ def main() -> None:
             st.image(bgr_to_rgb(annotated_bgr), use_container_width=True)
         with right:
             st.subheader("Plate Details")
-            st.metric("Plate number", plate_text)
+            detail_heading = "Plate number" if len(plate_results) == 1 else "Plate 1 number"
+            st.metric(detail_heading, plate_text)
             st.metric("Detection confidence", f"{best_detection.confidence:.2%}")
             st.metric("OCR confidence", f"{ocr_confidence:.2%}")
             if plate_text == UNSURE_PLATE and best_guess_text:
-                st.caption(f"Best OCR guess, not trusted: {best_guess_text}")
+                st.caption(f"Best OCR guess for Plate 1, not trusted: {best_guess_text}")
             st.caption(
-                f"Detected plate box: {plate_quality.box_width} x {plate_quality.box_height}px "
+                f"Plate 1 box: {plate_quality.box_width} x {plate_quality.box_height}px "
                 f"({plate_quality.status})."
             )
 
             crop_col, processed_col = st.columns(2)
             with crop_col:
-                st.image(bgr_to_rgb(crop_bgr), caption="Cropped plate", use_container_width=True)
+                crop_caption = "Cropped plate" if len(plate_results) == 1 else "Cropped Plate 1"
+                st.image(bgr_to_rgb(crop_bgr), caption=crop_caption, use_container_width=True)
             with processed_col:
+                processed_caption = (
+                    "Processed plate" if len(plate_results) == 1 else "Processed Plate 1"
+                )
                 st.image(
                     bgr_to_rgb(processed_image),
-                    caption="Strong preprocessed plate",
+                    caption=processed_caption,
                     use_container_width=True,
                     clamp=True,
                 )
@@ -423,16 +504,20 @@ def main() -> None:
             f"{saved_paths['processed_path'].relative_to(BASE_DIR)}"
         )
 
-        if len(detections) > 1:
+        if plate_results:
             st.subheader("All Detected Plates")
             st.dataframe(
                 [
                     {
-                        "rank": index + 1,
-                        "confidence": round(detection.confidence, 4),
-                        "box_xyxy": detection.xyxy,
+                        "plate": f"PLATE {result['index']}",
+                        "text": result["plate_text"],
+                        "best_guess": result["best_guess_text"],
+                        "detection_confidence": round(result["detection"].confidence, 4),
+                        "ocr_confidence": round(float(result["ocr_confidence"]), 4),
+                        "status": result["ocr_status"],
+                        "box_xyxy": result["detection"].xyxy,
                     }
-                    for index, detection in enumerate(detections)
+                    for result in plate_results
                 ],
                 use_container_width=True,
                 hide_index=True,

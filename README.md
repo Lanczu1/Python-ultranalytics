@@ -22,13 +22,13 @@ camera angle, plate style, and the quality of the trained YOLOv8 model.
 - Upload a vehicle image or choose a sample image
 - Detect the license plate with YOLOv8
 - Draw the detected bounding box on the original image
+- Label each detected box as `PLATE 1`, `PLATE 2`, and so on with its OCR text
 - Crop the detected plate region
 - Preprocess the plate crop with:
   - resize
   - grayscale
-  - contrast enhancement
-  - sharpening
-  - thresholding
+  - Gaussian blur
+  - Otsu thresholding
 - Read the plate number with EasyOCR
 - Show:
   - original image with bounding box
@@ -114,17 +114,17 @@ This workspace already contains a trained starter model at `models/best.pt`.
 
 1. The user uploads a vehicle image.
 2. YOLOv8 detects the plate bounding box.
-3. The app chooses the best detection by confidence.
-4. The plate area is cropped with a small padding.
-5. The crop is preprocessed with OpenCV.
-6. EasyOCR reads text from several processed plate variants.
-7. The app keeps the best valid plate result, or returns `UNSURE`.
-8. The result is saved to `records/plate_detections.csv`.
+3. The app ranks detections by confidence and keeps up to the selected plate count.
+4. Each plate area is cropped with a small padding.
+5. Each crop is preprocessed with OpenCV.
+6. EasyOCR reads text for each detected plate.
+7. Each bounding box is labeled with its own plate index and OCR result, or `UNSURE`.
+8. The results are saved to `records/plate_detections.csv`.
 
 ## Run The Streamlit App
 
 ```powershell
-streamlit run app.py
+py -m streamlit run app.py
 ```
 
 Then open:
@@ -198,8 +198,10 @@ For inference in the app:
 
 - Detection confidence: `0.25`
 - YOLO image size: `640`
+- Max plates: `5`
 - High-detail fallback: `On`
 - Minimum OCR confidence: `0.60`
+- Plate regex: `^[A-Z0-9]{5,10}$`
 
 These settings are the best balance of speed and accuracy for a CPU-only laptop
 or desktop with limited RAM.

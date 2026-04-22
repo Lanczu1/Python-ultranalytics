@@ -25,6 +25,7 @@ from src.plate_pipeline import (
 )
 from src.strict_plate_reader import (
     DEFAULT_PLATE_REGEX,
+    UNSURE_PLATE,
     load_easyocr_reader,
     read_plate_strict,
 )
@@ -133,29 +134,67 @@ def main() -> None:
         )
         return
 
-    best_detection = detections[0]
-    plate_quality = assess_plate_quality(best_detection.xyxy)
-    crop_bgr = crop_plate(
-        image_bgr,
-        best_detection.xyxy,
-        padding_ratio=recommended_padding_ratio(best_detection.xyxy),
-    )
     quiet_context = contextlib.nullcontext() if args.verbose else suppress_native_output()
+    plate_results: list[dict[str, object]] = []
     with quiet_context:
         reader = load_easyocr_reader()
-        ocr_result = read_plate_strict(
-            ocr_reader=reader,
-            plate_bgr=crop_bgr,
-            plate_regex=args.plate_regex,
-            minimum_confidence=args.min_ocr_confidence,
-            reject_tiny=True,
-        )
+        for index, detection in enumerate(detections, start=1):
+            crop_bgr = crop_plate(
+                image_bgr,
+                detection.xyxy,
+                padding_ratio=recommended_padding_ratio(detection.xyxy),
+            )
+            plate_quality = assess_plate_quality(detection.xyxy)
 
-    plate_text = ocr_result.plate
-    best_guess_text = ocr_result.best_guess
-    ocr_status = ocr_result.status
+            try:
+                ocr_result = read_plate_strict(
+                    ocr_reader=reader,
+                    plate_bgr=crop_bgr,
+                    plate_regex=args.plate_regex,
+                    minimum_confidence=args.min_ocr_confidence,
+                    reject_tiny=True,
+                )
+                plate_text = ocr_result.plate
+                best_guess_text = ocr_result.best_guess
+                ocr_status = ocr_result.status
+                processed_image = ocr_result.processed_image if ocr_result.processed_image is not None else crop_bgr
+                ocr_confidence = ocr_result.confidence
+            except Exception:
+                plate_text = UNSURE_PLATE
+                best_guess_text = ""
+                ocr_status = "ocr_failed"
+                processed_image = crop_bgr
+                ocr_confidence = 0.0
 
-    annotated_bgr = draw_plate_boxes(image_bgr, detections, plate_text=plate_text)
+            plate_results.append(
+                {
+                    "index": index,
+                    "detection": detection,
+                    "crop_bgr": crop_bgr,
+                    "plate_quality": plate_quality,
+                    "plate_text": plate_text,
+                    "best_guess_text": best_guess_text,
+                    "ocr_status": ocr_status,
+                    "processed_image": processed_image,
+                    "ocr_confidence": ocr_confidence,
+                }
+            )
+
+    primary_result = plate_results[0]
+    best_detection = primary_result["detection"]
+    plate_quality = primary_result["plate_quality"]
+    crop_bgr = primary_result["crop_bgr"]
+    plate_text = primary_result["plate_text"]
+    best_guess_text = primary_result["best_guess_text"]
+    ocr_status = primary_result["ocr_status"]
+    processed_image = primary_result["processed_image"]
+    ocr_confidence = primary_result["ocr_confidence"]
+
+    annotated_bgr = draw_plate_boxes(
+        image_bgr,
+        detections,
+        plate_texts=[str(result["plate_text"]) for result in plate_results],
+    )
     run_id = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
 
     annotated_path = output_dir / f"{run_id}_annotated.jpg"
@@ -164,29 +203,46 @@ def main() -> None:
 
     cv2.imwrite(str(annotated_path), annotated_bgr)
     cv2.imwrite(str(crop_path), crop_bgr)
-    processed_image = (
-        ocr_result.processed_image if ocr_result.processed_image is not None else crop_bgr
-    )
     cv2.imwrite(str(processed_path), processed_image)
 
-    append_record(
-        DEFAULT_RECORD_PATH,
-        {
-            "date_time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-            "image_filename": image_path.name,
-            "plate_number": plate_text,
-            "detection_confidence": round(best_detection.confidence, 4),
-            "ocr_confidence": round(ocr_result.confidence, 4),
-            "status": ocr_status,
-        },
-    )
+    timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    for result in plate_results:
+        detection = result["detection"]
+        append_record(
+            DEFAULT_RECORD_PATH,
+            {
+                "date_time": timestamp,
+                "image_filename": image_path.name,
+                "plate_number": result["plate_text"],
+                "detection_confidence": round(detection.confidence, 4),
+                "ocr_confidence": round(float(result["ocr_confidence"]), 4),
+                "status": result["ocr_status"],
+            },
+        )
 
-    print(json.dumps({"plate": plate_text, "confidence": round(ocr_result.confidence, 4)}, indent=2))
+    print(
+        json.dumps(
+            {
+                "plate": plate_text,
+                "confidence": round(float(ocr_confidence), 4),
+                "plates": [
+                    {
+                        "index": result["index"],
+                        "text": result["plate_text"],
+                        "confidence": round(float(result["ocr_confidence"]), 4),
+                        "status": result["ocr_status"],
+                    }
+                    for result in plate_results
+                ],
+            },
+            indent=2,
+        )
+    )
     if args.verbose:
         if plate_text == "UNSURE" and best_guess_text:
             print(f"Best OCR guess, not trusted: {best_guess_text}")
         print(f"Detection confidence: {best_detection.confidence:.2%}")
-        print(f"OCR confidence: {ocr_result.confidence:.2%}")
+        print(f"OCR confidence: {float(ocr_confidence):.2%}")
         print(f"OCR status: {ocr_status}")
         print(
             "Plate box quality: "
@@ -194,6 +250,16 @@ def main() -> None:
         )
         if plate_quality.status != "ok":
             print(f"Quality warning: {plate_quality.message}")
+        if len(plate_results) > 1:
+            print("Detected plates:")
+            for result in plate_results:
+                detection = result["detection"]
+                print(
+                    f"  Plate {result['index']}: {result['plate_text']} | "
+                    f"det={detection.confidence:.2%} | "
+                    f"ocr={float(result['ocr_confidence']):.2%} | "
+                    f"status={result['ocr_status']}"
+                )
         print(f"Annotated image: {annotated_path}")
         print(f"Cropped plate: {crop_path}")
         print(f"Processed plate: {processed_path}")

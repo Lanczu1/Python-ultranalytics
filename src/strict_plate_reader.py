@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import itertools
 import re
 from dataclasses import dataclass, field
 from typing import Any, Iterable, Optional
@@ -78,31 +77,31 @@ def read_plate_strict(
             raw_text=best_guess.raw_text,
             best_guess=best_guess.normalized_text or best_guess.cleaned_text,
             variant_name=best_guess.variant_name,
-            processed_image=variants.get("sharp_otsu"),
+            processed_image=variants.get("simple_otsu"),
             candidates=[best_guess] if best_guess.raw_text else [],
         )
 
     variants = build_strong_preprocessing_variants(plate_bgr)
-    regex = re.compile(plate_regex)
     all_candidates: list[OcrCandidate] = []
     valid_candidates: list[OcrCandidate] = []
 
     for variant_name, variant_image in variants.items():
         raw_candidates = run_easyocr(ocr_reader, variant_image)
         for raw_text, confidence in raw_candidates:
-            for normalized_text in normalize_plate_candidates(raw_text):
-                candidate = OcrCandidate(
-                    raw_text=raw_text,
-                    cleaned_text=clean_plate_text(raw_text),
-                    normalized_text=normalized_text,
-                    confidence=float(confidence),
-                    variant_name=variant_name,
-                    valid=bool(regex.fullmatch(normalized_text)),
-                )
-                all_candidates.append(candidate)
+            cleaned_text = clean_plate_text(raw_text)
+            validated_text = validate_plate_text(cleaned_text, plate_regex)
+            candidate = OcrCandidate(
+                raw_text=raw_text,
+                cleaned_text=cleaned_text,
+                normalized_text=cleaned_text,
+                confidence=float(confidence),
+                variant_name=variant_name,
+                valid=validated_text != UNSURE_PLATE,
+            )
+            all_candidates.append(candidate)
 
-                if candidate.valid and candidate.confidence >= minimum_confidence:
-                    valid_candidates.append(candidate)
+            if candidate.valid and candidate.confidence >= minimum_confidence:
+                valid_candidates.append(candidate)
 
     if valid_candidates:
         best = max(valid_candidates, key=lambda item: item.confidence)
@@ -125,47 +124,21 @@ def read_plate_strict(
         raw_text=best_guess.raw_text if best_guess else "",
         best_guess=best_guess.normalized_text if best_guess else "",
         variant_name=best_guess.variant_name if best_guess else "",
-        processed_image=variants.get(best_guess.variant_name) if best_guess else variants.get("sharp_otsu"),
+        processed_image=variants.get(best_guess.variant_name) if best_guess else variants.get("simple_otsu"),
         candidates=all_candidates,
     )
 
 
 def build_strong_preprocessing_variants(plate_bgr: np.ndarray) -> dict[str, np.ndarray]:
-    """Create OCR-ready variants using strong OpenCV preprocessing."""
+    """Create one OCR-ready variant using simple OpenCV preprocessing."""
 
-    isolated = isolate_plate_region(plate_bgr)
-    upscaled = upscale_plate(isolated, scale=2.0, min_width=900)
+    plate = cv2.resize(plate_bgr, None, fx=3, fy=3, interpolation=cv2.INTER_CUBIC)
+    gray = cv2.cvtColor(plate, cv2.COLOR_BGR2GRAY)
+    blur = cv2.GaussianBlur(gray, (3, 3), 0)
+    thresh = cv2.threshold(blur, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)[1]
 
-    gray = cv2.cvtColor(upscaled, cv2.COLOR_BGR2GRAY)
-    gray = normalize_illumination(gray)
-    filtered = cv2.bilateralFilter(gray, d=9, sigmaColor=75, sigmaSpace=75)
-
-    clahe = cv2.createCLAHE(clipLimit=2.5, tileGridSize=(8, 8))
-    contrast = clahe.apply(filtered)
-
-    sharpened = sharpen_image(contrast)
-    otsu = cv2.threshold(sharpened, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)[1]
-    adaptive = cv2.adaptiveThreshold(
-        sharpened,
-        255,
-        cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
-        cv2.THRESH_BINARY,
-        35,
-        9,
-    )
-    edges = cv2.Canny(sharpened, 80, 180)
-
-    # EasyOCR accepts numpy images. We keep grayscale variants as BGR so every
-    # preprocessing branch uses the same channel shape.
     return {
-        "perspective_color": upscaled,
-        "contrast_gray": gray_to_bgr(contrast),
-        "sharp_gray": gray_to_bgr(sharpened),
-        "sharp_otsu": gray_to_bgr(otsu),
-        "sharp_otsu_inv": gray_to_bgr(cv2.bitwise_not(otsu)),
-        "adaptive": gray_to_bgr(adaptive),
-        "adaptive_inv": gray_to_bgr(cv2.bitwise_not(adaptive)),
-        "canny_edges": gray_to_bgr(edges),
+        "simple_otsu": gray_to_bgr(thresh),
     }
 
 
@@ -286,27 +259,14 @@ def is_tiny_plate_crop(plate_bgr: np.ndarray) -> bool:
     return width < 65 or height < 18
 
 
-def run_easyocr(ocr_reader, image: np.ndarray) -> list[tuple[str, float]]:
+def run_easyocr(ocr_reader, plate: np.ndarray) -> list[tuple[str, float]]:
     """Run EasyOCR and normalize the output into text-confidence pairs."""
 
     try:
         raw_result = ocr_reader.readtext(
-            image,
-            detail=1,
-            paragraph=False,
-            decoder="greedy",
-            batch_size=1,
-            allowlist=OCR_ALLOWLIST,
-            min_size=3,
-            contrast_ths=0.05,
-            adjust_contrast=0.7,
-            text_threshold=0.4,
-            low_text=0.25,
-            link_threshold=0.2,
-            width_ths=0.7,
+            plate,
+            allowlist="ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789",
         )
-    except TypeError:
-        raw_result = ocr_reader.readtext(image)
     except Exception:
         return []
 
@@ -393,12 +353,11 @@ def read_best_unvalidated_guess(
     for variant_name, variant_image in variants.items():
         for raw_text, confidence in run_easyocr(ocr_reader, variant_image):
             cleaned = clean_plate_text(raw_text)
-            normalized = normalize_plate_candidates(raw_text)
             candidates.append(
                 OcrCandidate(
                     raw_text=raw_text,
                     cleaned_text=cleaned,
-                    normalized_text=normalized[0] if normalized else cleaned,
+                    normalized_text=cleaned,
                     confidence=float(confidence),
                     variant_name=variant_name,
                     valid=False,
@@ -428,65 +387,7 @@ def clean_plate_text(raw_text: str) -> str:
     return re.sub(r"[^A-Z0-9]", "", raw_text.upper())
 
 
-def normalize_plate_candidates(raw_text: str) -> list[str]:
-    """Clean OCR text and fix common mistakes based on expected plate positions."""
-
-    cleaned = clean_plate_text(raw_text)
-    if not cleaned:
-        return []
-
-    normalized: set[str] = {cleaned}
-    candidate_windows = [cleaned]
-    if len(cleaned) > 10:
-        for window_size in range(5, 11):
-            candidate_windows.extend(
-                cleaned[index : index + window_size]
-                for index in range(len(cleaned) - window_size + 1)
-            )
-
-    for candidate in candidate_windows:
-        if len(candidate) != 10:
-            continue
-
-        choices_by_position = [
-            letter_choices(candidate[0]),
-            letter_choices(candidate[1]),
-            digit_choices(candidate[2]),
-            digit_choices(candidate[3]),
-            letter_choices(candidate[4]),
-            letter_choices(candidate[5]),
-            digit_choices(candidate[6]),
-            digit_choices(candidate[7]),
-            digit_choices(candidate[8]),
-            digit_choices(candidate[9]),
-        ]
-
-        for choice_tuple in itertools.product(*choices_by_position):
-            normalized.add("".join(choice_tuple))
-
-    return sorted(normalized)
-
-
-def letter_choices(character: str) -> list[str]:
-    mapping = {
-        "0": ["O"],
-        "1": ["I"],
-        "8": ["B"],
-        "5": ["S"],
-    }
-    if character in mapping:
-        return mapping[character]
-    return [character] if "A" <= character <= "Z" else []
-
-
-def digit_choices(character: str) -> list[str]:
-    mapping = {
-        "O": ["0"],
-        "I": ["1"],
-        "L": ["1"],
-        "B": ["8"],
-        "S": ["5"],
-    }
-    if character in mapping:
-        return mapping[character]
-    return [character] if character.isdigit() else []
+def validate_plate_text(text: str, pattern: str = DEFAULT_PLATE_REGEX) -> str:
+    if not re.match(pattern, text):
+        text = UNSURE_PLATE
+    return text

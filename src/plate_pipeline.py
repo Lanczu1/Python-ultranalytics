@@ -349,7 +349,7 @@ def assess_plate_quality(xyxy: tuple[int, int, int, int]) -> PlateQuality:
 def draw_plate_boxes(
     image_bgr: np.ndarray,
     detections: list[PlateDetection],
-    plate_text: str = "",
+    plate_texts: Optional[list[str]] = None,
 ) -> np.ndarray:
     annotated = image_bgr.copy()
     colors = [(255, 190, 0), (0, 185, 255), (80, 220, 120), (230, 90, 210), (0, 120, 255)]
@@ -357,7 +357,9 @@ def draw_plate_boxes(
     for index, detection in enumerate(detections):
         x1, y1, x2, y2 = detection.xyxy
         color = colors[index % len(colors)]
-        label_text = plate_text if index == 0 and plate_text else f"PLATE {index + 1}"
+        label_text = f"PLATE {index + 1}"
+        if plate_texts and index < len(plate_texts) and plate_texts[index]:
+            label_text = f"{label_text}: {plate_texts[index]}"
         label = f"{label_text} {detection.confidence:.2f}"
 
         cv2.rectangle(annotated, (x1, y1), (x2, y2), color, 3)
