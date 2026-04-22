@@ -104,21 +104,132 @@ def main() -> None:
     ensure_project_folders((UPLOAD_DIR, RESULT_DIR, RECORD_PATH.parent))
     configure_cpu_runtime()
 
-    st.title("License Plate Detection + Plate Number Reading")
+    custom_ui = """
+    <style>
+    /* Dark theme adjustments and neon accents */
+    .stApp {
+        background-color: #0b0f19;
+        background-image: radial-gradient(circle at 50% 50%, #111827 0%, #0b0f19 100%);
+        color: #e2e8f0;
+    }
+    [data-testid="stSidebar"] {
+        background-color: rgba(15, 23, 42, 0.8) !important;
+        border-right: 1px solid rgba(0, 243, 255, 0.2);
+    }
+    .stButton>button, [data-testid="stFormSubmitButton"]>button, [data-testid="baseButton-secondary"], [data-testid="stFileUploaderDropzone"] button {
+        background: transparent !important;
+        border: 1px solid #00f3ff !important;
+        color: #00f3ff !important;
+        transition: all 0.3s ease;
+        text-transform: uppercase;
+        letter-spacing: 1px;
+        font-weight: 600;
+    }
+    .stButton>button:hover, [data-testid="stFormSubmitButton"]>button:hover, [data-testid="baseButton-secondary"]:hover, [data-testid="stFileUploaderDropzone"] button:hover {
+        background: rgba(0, 243, 255, 0.1) !important;
+        animation: buttonPulse 1s infinite alternate !important;
+    }
+    @keyframes buttonPulse {
+        0% { box-shadow: 0 0 5px rgba(0, 243, 255, 0.4); }
+        100% { box-shadow: 0 0 20px rgba(0, 243, 255, 0.8), inset 0 0 10px rgba(0, 243, 255, 0.3); }
+    }
+    h1, h2, h3 {
+        color: #00f3ff !important;
+    }
+    /* Sidebar Text & Inputs */
+    [data-testid="stSidebar"] label, 
+    [data-testid="stSidebar"] p, 
+    [data-testid="stSidebar"] span, 
+    [data-testid="stSidebar"] div.stMarkdown {
+        color: #e2e8f0 !important;
+    }
+    [data-testid="stSidebar"] input, 
+    [data-testid="stSidebar"] div[data-baseweb="select"] > div {
+        background-color: rgba(15, 23, 42, 0.9) !important;
+        color: #00f3ff !important;
+        border: 1px solid rgba(0, 243, 255, 0.3) !important;
+    }
+    /* Background Animation */
+    .bg-animation {
+        position: fixed;
+        top: 0; left: 0; width: 100vw; height: 100vh;
+        z-index: -1;
+        pointer-events: none;
+    }
+    .scan-line {
+        position: absolute;
+        width: 100%; height: 2px;
+        background: #00f3ff; opacity: 0.15;
+        box-shadow: 0 0 10px #00f3ff, 0 0 20px #00f3ff;
+        animation: scanVertical 8s linear infinite;
+    }
+    @keyframes scanVertical {
+        0% { top: -10%; }
+        100% { top: 110%; }
+    }
+    .box {
+        position: absolute; border: 1px solid rgba(0, 243, 255, 0.3);
+        box-shadow: inset 0 0 10px rgba(0, 243, 255, 0.1);
+        opacity: 0; animation: floatBox 6s infinite ease-in-out;
+    }
+    .box-1 { top: 20%; left: 10%; width: 60px; height: 30px; animation-delay: 0s; }
+    .box-2 { top: 60%; left: 80%; width: 100px; height: 40px; animation-delay: 2s; }
+    .box-3 { top: 80%; left: 30%; width: 80px; height: 35px; animation-delay: 4s; }
+    .box-4 { top: 30%; left: 60%; width: 50px; height: 25px; animation-delay: 1s; }
+    @keyframes floatBox {
+        0%, 100% { transform: translateY(0) scale(1); opacity: 0; }
+        50% { transform: translateY(-20px) scale(1.05); opacity: 0.4; }
+    }
+    /* Logo */
+    .custom-logo {
+        display: flex; align-items: center; gap: 15px; margin-bottom: 30px; margin-top: 10px;
+    }
+    .logo-icon {
+        font-family: monospace; font-size: 2.5rem; color: #00f3ff;
+        animation: pulseIcon 2s infinite;
+    }
+    .logo-text { font-size: 2.5rem; font-weight: 300; letter-spacing: 2px; color: white; margin: 0; }
+    .logo-highlight { font-weight: 700; color: #00f3ff; text-shadow: 0 0 15px rgba(0, 243, 255, 0.5); }
+    @keyframes pulseIcon {
+        0%, 100% { text-shadow: 0 0 5px #00f3ff; opacity: 0.8; }
+        50% { text-shadow: 0 0 20px #00f3ff, 0 0 30px #00f3ff; opacity: 1; }
+    }
+    /* Hide Streamlit elements */
+    #MainMenu {visibility: hidden;}
+    footer {visibility: hidden;}
+    header {background-color: transparent !important;}
+    </style>
+    
+    <div class="bg-animation">
+        <div class="scan-line"></div>
+        <div class="box box-1"></div>
+        <div class="box box-2"></div>
+        <div class="box box-3"></div>
+        <div class="box box-4"></div>
+    </div>
+    
+    <div class="custom-logo">
+        <span class="logo-icon">[ ]</span>
+        <h1 class="logo-text">Plate<span class="logo-highlight">DETECTOR</span></h1>
+    </div>
+    """
+    st.markdown(custom_ui, unsafe_allow_html=True)
 
     sample_images = get_sample_images(SAMPLE_DIRS, BASE_DIR)
 
     with st.sidebar:
         st.header("Settings")
-        model_path = st.text_input("YOLOv8 model", value=str(MODEL_PATH))
-        confidence = st.slider("Detection confidence", 0.05, 0.95, 0.25, 0.05)
-        image_size = st.select_slider("YOLO image size", options=[416, 512, 640, 768], value=640)
-        max_detections = st.slider("Max plates", 1, 5, 3)
-        high_detail = st.checkbox("High-detail fallback", value=True)
-        min_ocr_confidence = st.slider("Minimum OCR confidence", 0.50, 0.98, 0.60, 0.01)
-        plate_regex = st.text_input("Plate regex", value=DEFAULT_PLATE_REGEX)
-        selected_sample = st.selectbox("Sample image", options=["None"] + sample_images)
-        st.caption("Ryzen 5 + 8 GB RAM tip: start with 640 image size and keep high-detail fallback on.")
+        with st.form("config_form"):
+            model_path = st.text_input("YOLOv8 model", value=str(MODEL_PATH))
+            confidence = st.slider("Detection confidence", 0.05, 0.95, 0.25, 0.05)
+            image_size = st.select_slider("YOLO image size", options=[416, 512, 640, 768], value=640)
+            max_detections = st.slider("Max plates", 1, 5, 3)
+            high_detail = st.checkbox("High-detail fallback", value=True)
+            min_ocr_confidence = st.slider("Minimum OCR confidence", 0.50, 0.98, 0.60, 0.01)
+            plate_regex = st.text_input("Plate regex", value=DEFAULT_PLATE_REGEX)
+            selected_sample = st.selectbox("Sample image", options=["None"] + sample_images)
+            st.form_submit_button("Apply Configuration")
+            
 
     uploaded_file = st.file_uploader(
         "Vehicle image",
@@ -130,6 +241,7 @@ def main() -> None:
 
     if image_bgr is None:
         st.info("Upload a vehicle image or choose a sample image from the sidebar.")
+        st.warning("Make sure your uploaded image is in high resolution.")
         show_recent_records()
         return
 
@@ -196,19 +308,47 @@ def main() -> None:
             padding_ratio=recommended_padding_ratio(best_detection.xyxy),
         )
 
-        with st.spinner("Reading plate number with EasyOCR..."):
-            try:
-                reader = get_cached_reader()
-                ocr_result = read_plate_strict(
-                    ocr_reader=reader,
-                    plate_bgr=crop_bgr,
-                    plate_regex=plate_regex,
-                    minimum_confidence=min_ocr_confidence,
-                    reject_tiny=True,
-                )
-            except Exception as exc:
-                ocr_result = None
-                st.warning(f"EasyOCR could not run: {exc}")
+        ocr_loading = st.empty()
+        ocr_loading.markdown("""
+        <style>
+        .custom-loader-container {
+            display: flex; flex-direction: column; align-items: center; justify-content: center;
+            padding: 40px; background: rgba(15, 23, 42, 0.8);
+            border: 1px solid rgba(0, 243, 255, 0.5); border-radius: 10px;
+            box-shadow: 0 0 20px rgba(0, 243, 255, 0.2); margin: 20px 0;
+        }
+        .custom-loader {
+            width: 50px; height: 50px; border: 4px solid rgba(0, 243, 255, 0.1);
+            border-top-color: #00f3ff; border-radius: 50%;
+            animation: customSpin 1s linear infinite;
+        }
+        .custom-loading-text {
+            margin-top: 20px; color: #00f3ff; letter-spacing: 3px; font-size: 14px;
+            text-shadow: 0 0 10px rgba(0, 243, 255, 0.5); animation: customPulse 1.5s infinite alternate;
+        }
+        @keyframes customSpin { to { transform: rotate(360deg); } }
+        @keyframes customPulse { from { opacity: 0.6; } to { opacity: 1; } }
+        </style>
+        <div class="custom-loader-container">
+            <div class="custom-loader"></div>
+            <div class="custom-loading-text">READING PLATE NUMBER WITH EASYOCR...</div>
+        </div>
+        """, unsafe_allow_html=True)
+
+        try:
+            reader = get_cached_reader()
+            ocr_result = read_plate_strict(
+                ocr_reader=reader,
+                plate_bgr=crop_bgr,
+                plate_regex=plate_regex,
+                minimum_confidence=min_ocr_confidence,
+                reject_tiny=True,
+            )
+        except Exception as exc:
+            ocr_result = None
+            st.warning(f"EasyOCR could not run: {exc}")
+            
+        ocr_loading.empty()
 
         plate_text = UNSURE_PLATE
         best_guess_text = ""
